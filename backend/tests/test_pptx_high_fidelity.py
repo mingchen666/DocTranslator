@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 from pptx import Presentation
 from pptx.chart.data import ChartData
 from pptx.enum.chart import XL_CHART_TYPE
-from pptx.enum.shapes import MSO_SHAPE_TYPE
+from pptx.enum.shapes import MSO_SHAPE, MSO_SHAPE_TYPE
 from pptx.enum.text import MSO_AUTO_SIZE
 from pptx.oxml import parse_xml
 from pptx.oxml.ns import nsdecls, qn
@@ -304,6 +304,34 @@ class PptxInlineTests(unittest.TestCase):
             )
 
 
+def _move_into_group(group, shape):
+    """python-pptx 不支持向组合直接添加图片/图表，先加到幻灯片再移动 XML 节点。"""
+    group._element.append(shape._element)
+
+
+def _attach_picture_fill(shape):
+    blip_fill = parse_xml(
+        '<a:blipFill %s><a:blip r:embed="rId1"/></a:blipFill>' % nsdecls('a', 'r')
+    )
+    shape._element.spPr.append(blip_fill)
+
+
+def _build_group_with_picture_and_chart(slide, image_path):
+    group = slide.shapes.add_group_shape()
+    grouped = group.shapes.add_textbox(Inches(1), Inches(1), Inches(2), Inches(0.8))
+    grouped.text_frame.paragraphs[0].text = 'Grouped text'
+    picture = slide.shapes.add_picture(str(image_path), Inches(4), Inches(4), Inches(0.5), Inches(0.5))
+    _move_into_group(group, picture)
+    chart_data = ChartData()
+    chart_data.categories = ['A', 'B']
+    chart_data.add_series('Series', (1, 2))
+    chart = slide.shapes.add_chart(
+        XL_CHART_TYPE.COLUMN_CLUSTERED, Inches(3), Inches(2), Inches(3), Inches(2), chart_data,
+    )
+    _move_into_group(group, chart)
+    return group
+
+
 class PptxHighFidelityTests(unittest.TestCase):
     def _run_translation(self, source: Path, target: Path, mode: str):
         with patch.object(
@@ -377,6 +405,152 @@ class PptxHighFidelityTests(unittest.TestCase):
             font_scale = long_text_shape.text_frame._txBody.bodyPr.normAutofit.fontScale
             self.assertGreaterEqual(font_scale, 60.0)
             self.assertLess(font_scale, 100.0)
+
+    def test_picture_inside_group_does_not_skip_group_text(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            directory = Path(temp_dir)
+            image = directory / 'pixel.png'
+            image.write_bytes(PNG_1X1)
+            source = directory / 'source.pptx'
+            target = directory / 'target.pptx'
+            presentation = Presentation()
+            slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+            group = slide.shapes.add_group_shape()
+            grouped = group.shapes.add_textbox(Inches(1), Inches(1), Inches(2), Inches(0.8))
+            grouped.text_frame.paragraphs[0].text = 'Grouped text'
+            picture = slide.shapes.add_picture(str(image), Inches(4), Inches(4), Inches(0.5), Inches(0.5))
+            _move_into_group(group, picture)
+            presentation.save(source)
+
+            source_presentation = Presentation(source)
+            baseline = powerpoint._capture_presentation_baseline(source_presentation)
+            self.assertEqual(
+                powerpoint._audit_extraction_coverage(
+                    source_presentation, powerpoint._extract_all_blocks(source_presentation)
+                ),
+                [],
+            )
+
+            self.assertTrue(self._run_translation(source, target, 'trans_all_only_inherit'))
+            output = Presentation(target)
+            snapshot = powerpoint._snapshot_slide(output.slides[0])
+            self.assertEqual(snapshot['structure'], baseline['slides'][0]['structure'])
+            self.assertEqual(snapshot['relationships'], baseline['slides'][0]['relationships'])
+            self.assertIn('Texte groupe', _all_text(output.slides[0]))
+            output_group = next(
+                shape for shape in output.slides[0].shapes
+                if shape.shape_type == MSO_SHAPE_TYPE.GROUP
+            )
+            self.assertTrue(
+                any(child.shape_type == MSO_SHAPE_TYPE.PICTURE for child in output_group.shapes)
+            )
+
+    def test_chart_inside_group_does_not_skip_group_text(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            directory = Path(temp_dir)
+            image = directory / 'pixel.png'
+            image.write_bytes(PNG_1X1)
+            source = directory / 'source.pptx'
+            target = directory / 'target.pptx'
+            presentation = Presentation()
+            slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+            _build_group_with_picture_and_chart(slide, image)
+            presentation.save(source)
+
+            source_presentation = Presentation(source)
+            baseline = powerpoint._capture_presentation_baseline(source_presentation)
+
+            self.assertTrue(self._run_translation(source, target, 'trans_all_only_inherit'))
+            output = Presentation(target)
+            snapshot = powerpoint._snapshot_slide(output.slides[0])
+            self.assertEqual(snapshot['structure'], baseline['slides'][0]['structure'])
+            self.assertEqual(snapshot['relationships'], baseline['slides'][0]['relationships'])
+            self.assertIn('Texte groupe', _all_text(output.slides[0]))
+            output_group = next(
+                shape for shape in output.slides[0].shapes
+                if shape.shape_type == MSO_SHAPE_TYPE.GROUP
+            )
+            grouped_chart = next(child for child in output_group.shapes if child.has_chart)
+            self.assertEqual(grouped_chart.chart.series[0].name, 'Series')
+
+    def test_nested_groups_with_picture_translate_deep_text(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            directory = Path(temp_dir)
+            image = directory / 'pixel.png'
+            image.write_bytes(PNG_1X1)
+            source = directory / 'source.pptx'
+            target = directory / 'target.pptx'
+            presentation = Presentation()
+            slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+            outer = slide.shapes.add_group_shape()
+            inner = outer.shapes.add_group_shape()
+            deep = inner.shapes.add_textbox(Inches(1), Inches(1), Inches(2), Inches(0.8))
+            deep.text_frame.paragraphs[0].text = 'Deep nested text'
+            picture = slide.shapes.add_picture(str(image), Inches(4), Inches(4), Inches(0.5), Inches(0.5))
+            inner._element.append(picture._element)
+            presentation.save(source)
+
+            def translate_deep(trans, texts, event):
+                for item in texts:
+                    item['text'] = item['text'].replace(
+                        'Deep nested text', 'Texte profond imbrique'
+                    )
+                    item['count'] = 1
+                    item['complete'] = True
+                    item['fallback_used'] = False
+                return True
+
+            with patch.object(
+                powerpoint.to_translate, 'translate_batch', translate_deep
+            ), patch.object(
+                powerpoint.to_translate, 'complete', return_value=True
+            ), patch.object(powerpoint.to_translate, 'error'):
+                self.assertTrue(powerpoint.start({
+                    'id': 11,
+                    'file_path': str(source),
+                    'target_file': str(target),
+                    'type': 'trans_all_only_inherit',
+                    'lang': '法语',
+                }))
+
+            output = Presentation(target)
+
+            def deep_texts(current_slide):
+                def visit(shapes):
+                    for shape in shapes:
+                        if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+                            yield from visit(shape.shapes)
+                        elif shape.has_text_frame:
+                            yield shape.text_frame.text
+                return list(visit(current_slide.shapes))
+
+            self.assertIn('Texte profond imbrique', deep_texts(output.slides[0]))
+
+    def test_audit_failure_does_not_abort_translation(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            directory = Path(temp_dir)
+            source = directory / 'source.pptx'
+            target = directory / 'target.pptx'
+            presentation = Presentation()
+            slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+            textbox = slide.shapes.add_textbox(Inches(1), Inches(1), Inches(2), Inches(0.8))
+            textbox.text_frame.paragraphs[0].text = 'Grouped text'
+            presentation.save(source)
+
+            with patch.object(
+                powerpoint,
+                '_audit_extraction_coverage',
+                side_effect=RuntimeError('audit failed'),
+            ), self.assertLogs(level='ERROR') as captured:
+                self.assertTrue(
+                    self._run_translation(source, target, 'trans_all_only_inherit')
+                )
+
+            self.assertTrue(
+                any('覆盖率审计失败' in message for message in captured.output)
+            )
+            output = Presentation(target)
+            self.assertIn('Texte groupe', _all_text(output.slides[0]))
 
     def test_bilingual_mode_keeps_original_and_uses_stable_shape_ids(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -472,6 +646,81 @@ class PptxHighFidelityTests(unittest.TestCase):
                         fake_presentation, str(target), baseline, False
                     )
             self.assertFalse(target.exists())
+
+
+class PptxContainerDetectionTests(unittest.TestCase):
+    def test_group_with_picture_and_chart_is_not_picture_or_chart(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            image = Path(temp_dir) / 'pixel.png'
+            image.write_bytes(PNG_1X1)
+            presentation = Presentation()
+            slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+            group = _build_group_with_picture_and_chart(slide, image)
+
+            self.assertFalse(powerpoint._is_picture(group))
+            self.assertFalse(powerpoint._is_chart(group))
+            self.assertFalse(powerpoint._is_nontext_object(group))
+
+            children = list(group.shapes)
+            child_picture = next(
+                child for child in children if child.shape_type == MSO_SHAPE_TYPE.PICTURE
+            )
+            child_chart = next(
+                child for child in children if child.shape_type == MSO_SHAPE_TYPE.CHART
+            )
+            self.assertTrue(powerpoint._is_picture(child_picture))
+            self.assertTrue(powerpoint._is_chart(child_chart))
+
+            blocks = powerpoint._extract_all_blocks(presentation)
+            self.assertIn('Grouped text', [block.original_text for block in blocks])
+
+    def test_image_filled_autoshape_detection_uses_own_structure(self):
+        presentation = Presentation()
+        slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+
+        filled = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, 0, 0, Inches(1), Inches(1))
+        _attach_picture_fill(filled)
+        self.assertTrue(powerpoint._is_picture(filled))
+
+        filled_with_text = slide.shapes.add_shape(
+            MSO_SHAPE.RECTANGLE, Inches(2), 0, Inches(2), Inches(1)
+        )
+        _attach_picture_fill(filled_with_text)
+        filled_with_text.text_frame.text = 'Visible label'
+        self.assertFalse(powerpoint._is_picture(filled_with_text))
+
+    def test_audit_reports_text_left_out_of_extraction(self):
+        presentation = Presentation()
+        slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+        group = slide.shapes.add_group_shape()
+        grouped = group.shapes.add_textbox(Inches(1), Inches(1), Inches(2), Inches(0.8))
+        grouped.text_frame.paragraphs[0].text = 'Grouped text'
+
+        missing = powerpoint._audit_extraction_coverage(presentation, [])
+        self.assertEqual(
+            [(item[1], item[2], item[5]) for item in missing],
+            [(grouped.shape_id, 'para', 0)],
+        )
+
+        blocks = powerpoint._extract_all_blocks(presentation)
+        self.assertEqual(powerpoint._audit_extraction_coverage(presentation, blocks), [])
+
+    def test_audit_covers_complex_fixture_with_tables_groups_charts(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            directory = Path(temp_dir)
+            image = directory / 'pixel.png'
+            image.write_bytes(PNG_1X1)
+            source = directory / 'source.pptx'
+            _build_complex_presentation(source, image)
+            presentation = Presentation(source)
+
+            blocks = powerpoint._extract_all_blocks(presentation)
+            self.assertEqual(powerpoint._audit_extraction_coverage(presentation, blocks), [])
+
+            missing = powerpoint._audit_extraction_coverage(presentation, [])
+            locations = {item[2] for item in missing}
+            self.assertIn('cell', locations)
+            self.assertIn('para', locations)
 
 
 if __name__ == '__main__':
