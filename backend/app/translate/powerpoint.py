@@ -102,6 +102,16 @@ def start(trans: Dict[str, Any]) -> bool:
         to_translate.error(translate_id, f'提取PPTX文本失败: {exc}')
         return False
 
+    try:
+        missing_paragraphs = _audit_extraction_coverage(prs, all_blocks)
+        if missing_paragraphs:
+            logging.warning(
+                '[任务%s] PPTX有%s个含文本段落未被提取（slide_index, shape_id, 位置, 行, 列, 段落号）: %s',
+                translate_id, len(missing_paragraphs), missing_paragraphs[:20],
+            )
+    except Exception:
+        logging.exception('[任务%s] PPTX提取覆盖率审计失败', translate_id)
+
     blocks_to_translate = [block for block in all_blocks if not block.skip]
     if not blocks_to_translate:
         try:
@@ -157,14 +167,79 @@ def _extract_all_blocks(prs: Presentation) -> List[TextBlock]:
     return blocks
 
 
+def _audit_extraction_coverage(
+    prs: Presentation, blocks: List[TextBlock]
+) -> List[Tuple[int, int, str, int, int, int]]:
+    """独立全量遍历，找出"有可提取文本却未进入提取结果"的段落。
+
+    返回缺漏段落列表，元素为
+    (slide_index, shape_id, location, row, col, paragraph_index)；
+    非文本形状（图片/图表/媒体）不计入。用于兜底发现新的容器类型漏提取问题。
+    """
+    extracted = set()
+    for block in blocks:
+        if block.location_type == 'table_cell':
+            extracted.add((
+                block.slide_index, block.shape_id, 'cell',
+                block.cell_row, block.cell_col, block.cell_paragraph_index,
+            ))
+        else:
+            extracted.add((
+                block.slide_index, block.shape_id, 'para',
+                -1, -1, block.paragraph_index,
+            ))
+
+    missing: List[Tuple[int, int, str, int, int, int]] = []
+
+    def is_eligible(paragraph) -> bool:
+        plan = build_inline_plan(paragraph)
+        return bool(plan.original_text and plan.original_text.strip() and plan.spans)
+
+    def visit(shape, slide_index):
+        if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+            for child in shape.shapes:
+                visit(child, slide_index)
+            return
+        if _is_nontext_object(shape):
+            return
+        if shape.has_table:
+            processed_cells: Set[int] = set()
+            for row_index, row in enumerate(shape.table.rows):
+                for column_index, cell in enumerate(row.cells):
+                    cell_identity = id(cell._tc)
+                    if cell_identity in processed_cells:
+                        continue
+                    processed_cells.add(cell_identity)
+                    for paragraph_index, paragraph in enumerate(cell.text_frame.paragraphs):
+                        key = (
+                            slide_index, shape.shape_id, 'cell',
+                            row_index, column_index, paragraph_index,
+                        )
+                        if key not in extracted and is_eligible(paragraph):
+                            missing.append(key)
+            return
+        if shape.has_text_frame:
+            for paragraph_index, paragraph in enumerate(shape.text_frame.paragraphs):
+                key = (
+                    slide_index, shape.shape_id, 'para', -1, -1, paragraph_index,
+                )
+                if key not in extracted and is_eligible(paragraph):
+                    missing.append(key)
+
+    for slide_index, slide in enumerate(prs.slides):
+        for shape in slide.shapes:
+            visit(shape, slide_index)
+    return missing
+
+
 def _extract_shape_blocks(shape: BaseShape, slide_index: int, next_uid) -> List[TextBlock]:
-    if _is_nontext_object(shape):
-        return []
     if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
         blocks: List[TextBlock] = []
         for child in shape.shapes:
             blocks.extend(_extract_shape_blocks(child, slide_index, next_uid))
         return blocks
+    if _is_nontext_object(shape):
+        return []
 
     geometry = _get_shape_geometry(shape)
     if shape.has_table:
@@ -204,7 +279,9 @@ def _is_picture(shape: BaseShape) -> bool:
     except Exception:
         pass
     try:
-        blips = shape._element.findall('.//' + qn('a:blip'))
+        blips = shape._element.findall(
+            qn('p:spPr') + '/' + qn('a:blipFill') + '/' + qn('a:blip')
+        )
         return bool(blips and (not shape.has_text_frame or not shape.text_frame.text.strip()))
     except Exception:
         return False
@@ -217,7 +294,10 @@ def _is_chart(shape: BaseShape) -> bool:
     except Exception:
         pass
     try:
-        return bool(shape._element.findall('.//' + qn('c:chart')))
+        charts = shape._element.findall(
+            qn('a:graphic') + '/' + qn('a:graphicData') + '/' + qn('c:chart')
+        )
+        return bool(charts)
     except Exception:
         return False
 
